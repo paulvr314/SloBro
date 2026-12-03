@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * mm/mpc_hist.c
+ *
+ * A coarse tick clock for MPC tracking. See include/linux/mpc_hist.h.
+ *
+ * The clock is computed when it is read: the current tick is
+ * (jiffies - start_jiffies) / (MPC_HIST_TICK_SECS * HZ). jiffies has a
+ * resolution of 1/HZ (1-10 ms), far finer than a tick measured in
+ * seconds, and reading it is just a memory load, so this is cheap enough
+ * for hot paths such as the MGLRU hooks.
+ *
+ * Unsigned subtraction keeps the elapsed time correct across a jiffies
+ * wraparound, as long as one run stays shorter than a full wrap. That is
+ * no concern on 64-bit; on 32-bit with HZ=1000 it is about 49 days.
+ *
+ * jiffies stops while the system is suspended, so the clock does too.
+ */ 
+
+#include <linux/jiffies.h>      //for jiffies, HZ
+#include <linux/compiler.h>	 	//for WRITE_ONCE, READ_ONCE	
+#include <linux/build_bug.h>	//for static_assert
+#include <linux/atomic.h>		//for atomic_t
+#include <linux/slab.h>		//for kzalloc, kfree
+#include <linux/bug.h>			//for WARN_ON_ONCE
+
+#include <linux/mpc_hist.h>
+
+#define MPC_HIST_TICK_SECS	    60
+#define MPC_HIST_TICK_JIFFIES	((unsigned long)MPC_HIST_TICK_SECS * HZ)
+#define HISTOGAM_NR_BINS        10
+
+
+struct mpc_hist {
+	unsigned long start_jiffies;			//jiffies when we started counting
+	mpc_tick_t last_tick;					//last tick we recorded an event at
+	atomic_t histogram[HISTOGAM_NR_BINS];	//histogram of events on by tick count, circular
+	int histogram_top;						//index of the top bin in the histogram
+	atomic_t old_events;		    		//tracks pages that have moved through all bins above
+};
+
+/*How to manage histograms: Events will always be placed in the bin calculated as
+ (tick % HISTOGAM_NR_BINS). Since we start at tick 0, histogram top points to 0.
+ It then increases untill it raps around.*/
+
+/* ---------------------------------------------------------------------
+ * clock management
+ * --------------------------------------------------------------------- */
+
+// Current tick: whole MPC_HIST_TICK_SECS periods since the last reset
+mpc_tick_t mpc_clock_now(struct mpc_hist *hist)
+{
+	unsigned long elapsed = jiffies - hist->start_jiffies;
+
+	return (mpc_tick_t)(elapsed / MPC_HIST_TICK_JIFFIES);
+}
+
+// Get the difference between current tick of the clock and a previous tick.
+mpc_tick_t mpc_clock_elapsed(struct mpc_hist *hist, mpc_tick_t prev_tick)
+{
+	mpc_tick_t now = mpc_clock_now(hist);
+
+	return now - prev_tick;
+}
+
+/* ---------------------------------------------------------------------
+ * histogram upkeep
+ * --------------------------------------------------------------------- */
+
+//advance the histogram to the current tick, and move any bin that has left
+//the histogram into the bottom_bin counter.
+//sets last_tick to now, and histogram_top to the new top bin
+static void mpc_hist_advance(struct mpc_hist *hist, mpc_tick_t now)
+{
+	int top = hist->histogram_top;
+	int new_top = now % HISTOGAM_NR_BINS;
+	mpc_tick_t elapsed = now - hist->last_tick;
+
+	//if more ticks have occurred than bins, just clear everything
+	if (elapsed >= HISTOGAM_NR_BINS) {
+		int total = 0;
+		for (int i = 0; i < HISTOGAM_NR_BINS; i++) {
+			total += atomic_xchg(&hist->histogram[i], 0);
+		}
+		atomic_add(total, &hist->old_events);
+		top = new_top;
+	} else {
+		//advance the top bin to the current tick, clearing any bins we skip
+		while (top != new_top) {
+			top = (top + 1) % HISTOGAM_NR_BINS;
+			atomic_add(atomic_xchg(&hist->histogram[top], 0), &hist->old_events);
+		}
+	}
+
+	hist->histogram_top = new_top;
+	hist->last_tick = now;
+}
+
+static bool hist_should_advance(struct mpc_hist *hist, mpc_tick_t now)
+{
+	return now != hist->last_tick;
+}
+
+static void mpc_hist_advance_if_needed(struct mpc_hist *hist, mpc_tick_t now)
+{
+	if (hist_should_advance(hist, now))
+		mpc_hist_advance(hist, now);
+}
+
+/* ---------------------------------------------------------------------
+ * depth calculation
+ * --------------------------------------------------------------------- */
+
+//counts are kept signed so an unmatched remove shows up as a negative bin.
+//clamp to 0 here so a bookkeeping bug can't become a huge u32 depth that
+//lands in the MPC overflow bin.
+static u32 depth_clamp(int depth)
+{
+	if (WARN_ON_ONCE(depth < 0))
+		return 0;
+	return depth;
+}
+
+//get the depth from a bin in the histogram.
+//returns the number of events in all bins above the given bin,
+//plus half of the number of events in the given bin.
+static int get_depth(struct mpc_hist *hist, int hist_bin)
+{
+	//get half of current bin
+	int depth = atomic_read(&hist->histogram[hist_bin]) / 2;
+
+	//add number of events in all bins above, stopping once we've added the top bin
+	int bin = hist_bin;
+	int top = hist->histogram_top;
+	while (bin != top) {
+		bin = (bin + 1) % HISTOGAM_NR_BINS;
+		depth += atomic_read(&hist->histogram[bin]);
+	}
+
+	return depth;
+}
+
+//get the depth of an event in the old events bin
+//returns the total number of events in the histogram, 
+//plus half of the number of events in the old events bin.
+static int get_depth_old(struct mpc_hist *hist)
+{
+	int depth = atomic_read(&hist->old_events) / 2;
+
+	for (int i = 0; i < HISTOGAM_NR_BINS; i++) {
+		depth += atomic_read(&hist->histogram[i]);
+	}
+
+	return depth;
+}
+
+/* ---------------------------------------------------------------------
+ * record events
+ * --------------------------------------------------------------------- */
+
+ //records a time stamp in the histogram at the current tick
+ //also does upkeep on the histogram if needed
+ mpc_tick_t mpc_hist_record(struct mpc_hist *hist) {
+	//upkeep
+	mpc_tick_t now = mpc_clock_now(hist);
+	mpc_hist_advance_if_needed(hist, now);
+
+	//add to top bin
+	atomic_inc(&hist->histogram[hist->histogram_top]);
+
+	return now;
+ }
+
+ //removes an event from the histogram at the given tick
+ //also does upkeep on the histogram if needed
+ u32 mpc_hist_remove_get_depth(struct mpc_hist *hist, mpc_tick_t tick) {
+	//upkeep
+	mpc_tick_t now = mpc_clock_now(hist);
+	mpc_hist_advance_if_needed(hist, now);
+
+	//remove from the correct bin, checking first whether tick falls in the
+	//histogram or old events bin
+	//unsigned, so a tick from the future wraps to a huge value and is
+	//treated as old rather than decrementing an unrelated bin
+	mpc_tick_t elapsed = now - tick;
+	if (elapsed >= HISTOGAM_NR_BINS) {
+		//tick is in old_events
+		atomic_dec(&hist->old_events);
+		return depth_clamp(get_depth_old(hist));
+	}
+	atomic_dec(&hist->histogram[tick % HISTOGAM_NR_BINS]);
+	return depth_clamp(get_depth(hist, tick % HISTOGAM_NR_BINS));
+}
+
+/* ---------------------------------------------------------------------
+ * struct lifecycle
+ * --------------------------------------------------------------------- */
+
+//create a new mpc_hist struct and initialize everything to 0, including the clock
+struct mpc_hist *mpc_hist_init(void) {
+	
+	struct mpc_hist *hist = kzalloc(sizeof(struct mpc_hist), GFP_KERNEL);
+	if (!hist)
+		return NULL;
+
+	hist->start_jiffies = jiffies;
+	hist->histogram_top = 0;
+	atomic_set(&hist->old_events, 0);
+
+	return hist;
+}
+
+void mpc_hist_destroy(struct mpc_hist *hist)
+{
+	if (!hist)
+		return;
+
+	kfree(hist);
+}	
