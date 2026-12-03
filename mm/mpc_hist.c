@@ -22,7 +22,7 @@
 #include <linux/build_bug.h>	//for static_assert
 #include <linux/atomic.h>		//for atomic_t
 #include <linux/slab.h>		//for kzalloc, kfree
-#include <linux/bug.h>			//for WARN_ON_ONCE
+#include <linux/spinlock.h>		//for spinlock_t
 
 #include <linux/mpc_hist.h>
 
@@ -37,6 +37,7 @@ struct mpc_hist {
 	atomic_t histogram[HISTOGAM_NR_BINS];	//histogram of events on by tick count, circular
 	int histogram_top;						//index of the top bin in the histogram
 	atomic_t old_events;		    		//tracks pages that have moved through all bins above
+	spinlock_t lock;						//serializes advancing; record/remove stay lock-free
 };
 
 /*How to manage histograms: Events will always be placed in the bin calculated as
@@ -92,33 +93,36 @@ static void mpc_hist_advance(struct mpc_hist *hist, mpc_tick_t now)
 		}
 	}
 
-	hist->histogram_top = new_top;
-	hist->last_tick = now;
+	WRITE_ONCE(hist->histogram_top, new_top);
+	WRITE_ONCE(hist->last_tick, now);
 }
 
-static bool hist_should_advance(struct mpc_hist *hist, mpc_tick_t now)
-{
-	return now != hist->last_tick;
-}
-
+//advances at most once per tick. The common case (already at this tick) is a
+//single lock-free read. Otherwise take the lock and recheck, since another CPU
+//may have advanced already -- possibly past us, if our now is stale. Only ever
+//advance forward: a stale now would otherwise look like a huge elapsed time
+//and dump every bin into old_events.
 static void mpc_hist_advance_if_needed(struct mpc_hist *hist, mpc_tick_t now)
 {
-	if (hist_should_advance(hist, now))
+	if (likely(READ_ONCE(hist->last_tick) == now))
+		return;
+
+	spin_lock(&hist->lock);
+	if ((s32)(now - hist->last_tick) > 0)
 		mpc_hist_advance(hist, now);
+	spin_unlock(&hist->lock);
 }
 
 /* ---------------------------------------------------------------------
  * depth calculation
  * --------------------------------------------------------------------- */
 
-//counts are kept signed so an unmatched remove shows up as a negative bin.
-//clamp to 0 here so a bookkeeping bug can't become a huge u32 depth that
-//lands in the MPC overflow bin.
+//counts are kept signed, and small races can leave a bin slightly negative.
+//clamp to 0 here so that can't become a huge u32 depth that lands in the MPC
+//overflow bin.
 static u32 depth_clamp(int depth)
 {
-	if (WARN_ON_ONCE(depth < 0))
-		return 0;
-	return depth;
+	return depth < 0 ? 0 : depth;
 }
 
 //get the depth from a bin in the histogram.
@@ -131,7 +135,7 @@ static int get_depth(struct mpc_hist *hist, int hist_bin)
 
 	//add number of events in all bins above, stopping once we've added the top bin
 	int bin = hist_bin;
-	int top = hist->histogram_top;
+	int top = READ_ONCE(hist->histogram_top);
 	while (bin != top) {
 		bin = (bin + 1) % HISTOGAM_NR_BINS;
 		depth += atomic_read(&hist->histogram[bin]);
@@ -165,8 +169,9 @@ static int get_depth_old(struct mpc_hist *hist)
 	mpc_tick_t now = mpc_clock_now(hist);
 	mpc_hist_advance_if_needed(hist, now);
 
-	//add to top bin
-	atomic_inc(&hist->histogram[hist->histogram_top]);
+	//add to the bin for the tick we return (not histogram_top, which another
+	//CPU may have moved), so record and remove always touch the same bin
+	atomic_inc(&hist->histogram[now % HISTOGAM_NR_BINS]);
 
 	return now;
  }
@@ -206,6 +211,7 @@ struct mpc_hist *mpc_hist_init(void) {
 	hist->start_jiffies = jiffies;
 	hist->histogram_top = 0;
 	atomic_set(&hist->old_events, 0);
+	spin_lock_init(&hist->lock);
 
 	return hist;
 }

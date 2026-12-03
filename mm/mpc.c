@@ -57,7 +57,7 @@ struct mpc_endpoint {
     struct mutex lock;          /* serializes enable/disable */
 
     //histogram
-    struct mpc_hist *hist;  /* coarse tick clock for tracking time */
+    struct mpc_hist *hist;      /* coarse tick clock for tracking time */
 };
 
 /* ---------------------------------------------------------------------
@@ -103,20 +103,23 @@ static unsigned long mpc_gen_to_seq(struct lru_gen_folio *lrugen, int gen)
 
 //get total number of pages -- this may be too slow to run on every access
 //in the future I may want to precalcuate this to save time
+//nr_pages is updated lazily and can be briefly negative, so sum signed and
+//clamp at 0; otherwise a negative sum wraps to a huge unsigned depth and
+//lands in the overflow bin.
 static unsigned long mpc_sum_anon_gens(struct lru_gen_folio *lrugen,
                                         unsigned long from_seq,
                                         unsigned long to_seq)
 {
-    unsigned long pages = 0;
+    long pages = 0;
     unsigned long seq;
     int zone;
 
     for (seq = from_seq; seq <= to_seq; seq++) {
         int g = lru_gen_from_seq(seq);
         for (zone = 0; zone < MAX_NR_ZONES; zone++)
-            pages += lrugen->nr_pages[g][0][zone]; 
+            pages += READ_ONCE(lrugen->nr_pages[g][0][zone]);
     }
-    return pages;
+    return max(pages, 0L);
 }
 
 
