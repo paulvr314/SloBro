@@ -43,9 +43,13 @@ mpc_tick_t mpc_hist_record(struct mpc_hist *hist);
 //that tick in the histogram (never negative; matches record_depth()'s u32)
 u32 mpc_hist_remove_get_depth(struct mpc_hist *hist, mpc_tick_t prev_tick);
 
+//return the depth an event in the old events bin would have, without
+//removing anything (for accesses with no valid tick)
+u32 mpc_hist_get_depth_old(struct mpc_hist *hist);
+
 //create a new mpc_hist struct and initialize everything to 0, including the clock
 struct mpc_hist *mpc_hist_init(void);
 
-void mpc_hist_destroy(struct mpc_hist *hist);
+void mpc_hist_free(struct mpc_hist *hist);
 
 #endif /* _MPC_HIST_H */

@@ -22,6 +22,7 @@
 
 #include <linux/mpc.h>
 #include <linux/mpc_hist.h>
+#include <linux/swap_cgroup.h>  /* per-swap-slot memcg id + mpc tick     */
 #include <linux/seq_file.h>
 
 #include "internal.h"          /* mm-internal helpers, already in mm/ */
@@ -200,25 +201,101 @@ void mpc_hook_from_gen(struct folio *folio, struct lru_gen_folio *lrugen, struct
     atomic_inc(&memcg->mpc->accesses);
 }
 
-void mpc_hook_slow_refault(struct folio *folio)
+/* ---------------------------------------------------------------------
+ * Swap tracking
+ *
+ * Each swap slot stores (in swap_cgroup) the id of the memcg that owns it
+ * and the tick + 1 at which the page was swapped out (0 = no stamp).
+ * Invariant: a nonzero stamp means there is exactly one event for that slot
+ * in the histogram of the memcg named by the slot's id. Swap-out stamps and
+ * records; refault and slot free each clear the stamp atomically, and
+ * whichever gets there first removes the event.
+ * --------------------------------------------------------------------- */
+
+//called from __remove_mapping when an anon page actually leaves memory
+void mpc_hook_swapout(struct folio *folio, swp_entry_t entry)
+{
+    struct mem_cgroup *memcg;
+
+    //shmem also goes through the swap cache, but is swapped back in via
+    //shmem_swapin_folio, never do_swap_page
+    if (!folio_test_anon(folio))
+        return;
+
+    //a readahead page that was never faulted in is being evicted again:
+    //it has been out since its first stamp, so keep that one. The folio is
+    //locked, frozen and still in the swap cache, so nobody can refault or
+    //free this slot under us.
+    if (lookup_swap_cgroup_mpc_tick(entry))
+        return;
+
+    //use the slot's memcg, not folio_memcg(): slot free only knows the id,
+    //so record and remove must use the same histogram
+    rcu_read_lock();
+    memcg = mem_cgroup_from_id(lookup_swap_cgroup_id(entry));
+    if (memcg && memcg->mpc)
+        swap_cgroup_xchg_mpc_tick(entry, mpc_hist_record(memcg->mpc->hist) + 1);
+    rcu_read_unlock();
+}
+
+//called from do_swap_page before swap_free(), when a page that came from
+//swap is mapped back in. The faulting memcg records the depth.
+void mpc_hook_slow_refault(struct folio *folio, swp_entry_t entry)
 {
     struct mem_cgroup *memcg = folio_memcg(folio);
+    struct mem_cgroup *swap_memcg;
     struct lru_gen_folio *lrugen;
     unsigned long depth;
+    mpc_tick_t stamp;
+    u32 swap_depth = 0;
+    bool have_swap_depth = false;
+
+    //consume the stamp first, even if we won't record, so the event is
+    //removed exactly once (slot free would otherwise remove it again)
+    stamp = swap_cgroup_xchg_mpc_tick(entry, 0);
+    if (stamp) {
+        rcu_read_lock();
+        swap_memcg = mem_cgroup_from_id(lookup_swap_cgroup_id(entry));
+        if (swap_memcg && swap_memcg->mpc) {
+            swap_depth = mpc_hist_remove_get_depth(swap_memcg->mpc->hist,
+                                                   stamp - 1);
+            //the tick only means something in the histogram it was
+            //recorded in
+            have_swap_depth = (swap_memcg == memcg);
+        }
+        rcu_read_unlock();
+    }
 
     if (!mpc_should_track(folio, memcg))
         return;
 
+    //no stamp (most likely swapped out before this memcg existed), or
+    //stamped by another memcg's histogram: treat it as an old event here
+    if (!have_swap_depth)
+        swap_depth = mpc_hist_get_depth_old(memcg->mpc->hist);
+
     lrugen = &folio_lruvec(folio)->lrugen;
 
-    //total pages in mem + half of total swap pages
+    //all anon pages in memory + pages swapped out more recently than this one
     depth = mpc_sum_anon_gens(lrugen, lrugen->min_seq[0], lrugen->max_seq);
-    depth +=(total_swap_pages - get_nr_swap_pages()) / 2;
+    depth += swap_depth;
     record_depth(memcg->mpc, depth);
 
     atomic_inc(&memcg->mpc->promotions);
 
     mpc_set_page_counted(folio);
+}
+
+//called from __mem_cgroup_uncharge_swap when a swap slot is freed. If the
+//stamp is still there, the page never came back through do_swap_page (exit,
+//munmap, dropped readahead, swapoff): remove its event without a depth.
+//Caller holds rcu_read_lock and memcg's id reference.
+void mpc_hook_swap_free(struct mem_cgroup *memcg, swp_entry_t entry)
+{
+    mpc_tick_t stamp = swap_cgroup_xchg_mpc_tick(entry, 0);
+
+    if (stamp && memcg->mpc)
+        mpc_hist_remove_get_depth(memcg->mpc->hist, stamp - 1);
 }
 
 /* ---------------------------------------------------------------------
@@ -384,23 +461,33 @@ static int mpc_thread_fn(void *data)
  * Init / teardown 
  * --------------------------------------------------------------------- */
 
- struct mpc_endpoint *mpc_endpoint_alloc(struct mem_cgroup *memcg)
- {
-	if (!mpc_mglru_active())
-		return NULL;
+struct mpc_endpoint *mpc_endpoint_alloc(struct mem_cgroup *memcg)
+{
+    struct mpc_hist *hist;
+    struct mpc_endpoint *mpc;
 
-	struct mpc_endpoint *mpc = kzalloc(sizeof(struct mpc_endpoint), GFP_KERNEL);
-	if (!mpc)
-		return NULL;
+    if (!mpc_mglru_active())
+        return NULL;
 
-	mpc->max_depth_bin = DEPTH_NR_BINS - 1;
+    hist = mpc_hist_init();
+    if (!hist)
+        return NULL;
+
+    mpc = kzalloc(sizeof(struct mpc_endpoint), GFP_KERNEL);
+    if (!mpc) {
+        mpc_hist_free(hist);
+        return NULL;
+    }
+
+    mpc->max_depth_bin = DEPTH_NR_BINS - 1;
     mpc->binwidth = MPC_MAX_DEPTH / DEPTH_NR_BINS;
-	mpc->enabled = false;   //tracking starts when memory.mpc_enabled is set
+    mpc->enabled = false;   //tracking starts when memory.mpc_enabled is set
     mpc->memcg = memcg;
+    mpc->hist = hist;
     mutex_init(&mpc->lock);
 
-	return mpc;
- }
+    return mpc;
+}
 
 bool mpc_is_enabled(struct mpc_endpoint *mpc)
 {
@@ -449,5 +536,6 @@ void mpc_endpoint_free(struct mpc_endpoint *mpc)
         return;
     if (!IS_ERR_OR_NULL(mpc->thread))
         kthread_stop(mpc->thread);
+    mpc_hist_free(mpc->hist);
     kfree(mpc);
 }

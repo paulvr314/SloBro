@@ -23,25 +23,27 @@
 #include <linux/atomic.h>		//for atomic_t
 #include <linux/slab.h>		//for kzalloc, kfree
 #include <linux/spinlock.h>		//for spinlock_t
+#include <linux/printk.h>		//for pr_info
+#include <linux/kernel.h>		//for scnprintf
 
 #include <linux/mpc_hist.h>
 
 #define MPC_HIST_TICK_SECS	    60
 #define MPC_HIST_TICK_JIFFIES	((unsigned long)MPC_HIST_TICK_SECS * HZ)
-#define HISTOGAM_NR_BINS        10
+#define HISTOGRAM_NR_BINS        10
 
 
 struct mpc_hist {
 	unsigned long start_jiffies;			//jiffies when we started counting
 	mpc_tick_t last_tick;					//last tick we recorded an event at
-	atomic_t histogram[HISTOGAM_NR_BINS];	//histogram of events on by tick count, circular
+	atomic_t histogram[HISTOGRAM_NR_BINS];	//histogram of events on by tick count, circular
 	int histogram_top;						//index of the top bin in the histogram
 	atomic_t old_events;		    		//tracks pages that have moved through all bins above
 	spinlock_t lock;						//serializes advancing; record/remove stay lock-free
 };
 
 /*How to manage histograms: Events will always be placed in the bin calculated as
- (tick % HISTOGAM_NR_BINS). Since we start at tick 0, histogram top points to 0.
+ (tick % HISTOGRAM_NR_BINS). Since we start at tick 0, histogram top points to 0.
  It then increases untill it raps around.*/
 
 /* ---------------------------------------------------------------------
@@ -74,13 +76,13 @@ mpc_tick_t mpc_clock_elapsed(struct mpc_hist *hist, mpc_tick_t prev_tick)
 static void mpc_hist_advance(struct mpc_hist *hist, mpc_tick_t now)
 {
 	int top = hist->histogram_top;
-	int new_top = now % HISTOGAM_NR_BINS;
+	int new_top = now % HISTOGRAM_NR_BINS;
 	mpc_tick_t elapsed = now - hist->last_tick;
 
 	//if more ticks have occurred than bins, just clear everything
-	if (elapsed >= HISTOGAM_NR_BINS) {
+	if (elapsed >= HISTOGRAM_NR_BINS) {
 		int total = 0;
-		for (int i = 0; i < HISTOGAM_NR_BINS; i++) {
+		for (int i = 0; i < HISTOGRAM_NR_BINS; i++) {
 			total += atomic_xchg(&hist->histogram[i], 0);
 		}
 		atomic_add(total, &hist->old_events);
@@ -88,13 +90,34 @@ static void mpc_hist_advance(struct mpc_hist *hist, mpc_tick_t now)
 	} else {
 		//advance the top bin to the current tick, clearing any bins we skip
 		while (top != new_top) {
-			top = (top + 1) % HISTOGAM_NR_BINS;
+			top = (top + 1) % HISTOGRAM_NR_BINS;
 			atomic_add(atomic_xchg(&hist->histogram[top], 0), &hist->old_events);
 		}
 	}
 
 	WRITE_ONCE(hist->histogram_top, new_top);
 	WRITE_ONCE(hist->last_tick, now);
+}
+
+//debug: log the histogram as it is right before an advance. Bins are printed
+//newest first, starting at histogram_top, so position i holds events from
+//i ticks before last_tick. Caller holds hist->lock, so the layout is stable
+//(counts can still change under us, since record/remove are lock-free).
+static void mpc_hist_print(struct mpc_hist *hist, mpc_tick_t now)
+{
+	char buf[HISTOGRAM_NR_BINS * 12 + 1];
+	int len = 0;
+	int bin = hist->histogram_top;
+
+	for (int i = 0; i < HISTOGRAM_NR_BINS; i++) {
+		len += scnprintf(buf + len, sizeof(buf) - len, " %d",
+				 atomic_read(&hist->histogram[bin]));
+		bin = (bin + HISTOGRAM_NR_BINS - 1) % HISTOGRAM_NR_BINS;
+	}
+
+	pr_info("mpc_hist %p: last_tick=%u now=%u top=%d bins(newest first):%s old_events=%d\n",
+		hist, hist->last_tick, now, hist->histogram_top, buf,
+		atomic_read(&hist->old_events));
 }
 
 //advances at most once per tick. The common case (already at this tick) is a
@@ -108,8 +131,10 @@ static void mpc_hist_advance_if_needed(struct mpc_hist *hist, mpc_tick_t now)
 		return;
 
 	spin_lock(&hist->lock);
-	if ((s32)(now - hist->last_tick) > 0)
+	if ((s32)(now - hist->last_tick) > 0) {
+		mpc_hist_print(hist, now);	//debug
 		mpc_hist_advance(hist, now);
+	}
 	spin_unlock(&hist->lock);
 }
 
@@ -137,7 +162,7 @@ static int get_depth(struct mpc_hist *hist, int hist_bin)
 	int bin = hist_bin;
 	int top = READ_ONCE(hist->histogram_top);
 	while (bin != top) {
-		bin = (bin + 1) % HISTOGAM_NR_BINS;
+		bin = (bin + 1) % HISTOGRAM_NR_BINS;
 		depth += atomic_read(&hist->histogram[bin]);
 	}
 
@@ -151,7 +176,7 @@ static int get_depth_old(struct mpc_hist *hist)
 {
 	int depth = atomic_read(&hist->old_events) / 2;
 
-	for (int i = 0; i < HISTOGAM_NR_BINS; i++) {
+	for (int i = 0; i < HISTOGRAM_NR_BINS; i++) {
 		depth += atomic_read(&hist->histogram[i]);
 	}
 
@@ -171,7 +196,7 @@ static int get_depth_old(struct mpc_hist *hist)
 
 	//add to the bin for the tick we return (not histogram_top, which another
 	//CPU may have moved), so record and remove always touch the same bin
-	atomic_inc(&hist->histogram[now % HISTOGAM_NR_BINS]);
+	atomic_inc(&hist->histogram[now % HISTOGRAM_NR_BINS]);
 
 	return now;
  }
@@ -188,13 +213,24 @@ static int get_depth_old(struct mpc_hist *hist)
 	//unsigned, so a tick from the future wraps to a huge value and is
 	//treated as old rather than decrementing an unrelated bin
 	mpc_tick_t elapsed = now - tick;
-	if (elapsed >= HISTOGAM_NR_BINS) {
+	if (elapsed >= HISTOGRAM_NR_BINS) {
 		//tick is in old_events
 		atomic_dec(&hist->old_events);
 		return depth_clamp(get_depth_old(hist));
 	}
-	atomic_dec(&hist->histogram[tick % HISTOGAM_NR_BINS]);
-	return depth_clamp(get_depth(hist, tick % HISTOGAM_NR_BINS));
+	atomic_dec(&hist->histogram[tick % HISTOGRAM_NR_BINS]);
+	return depth_clamp(get_depth(hist, tick % HISTOGRAM_NR_BINS));
+}
+
+//returns the depth of an event in the old events bin without removing
+//anything. Used for accesses we have no valid tick for (no stamp, or the
+//page was stamped by a different cgroup's histogram).
+u32 mpc_hist_get_depth_old(struct mpc_hist *hist)
+{
+	//upkeep, so events that have aged out are counted in old_events
+	mpc_hist_advance_if_needed(hist, mpc_clock_now(hist));
+
+	return depth_clamp(get_depth_old(hist));
 }
 
 /* ---------------------------------------------------------------------
@@ -216,7 +252,7 @@ struct mpc_hist *mpc_hist_init(void) {
 	return hist;
 }
 
-void mpc_hist_destroy(struct mpc_hist *hist)
+void mpc_hist_free(struct mpc_hist *hist)
 {
 	if (!hist)
 		return;

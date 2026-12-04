@@ -7641,6 +7641,9 @@ void __mem_cgroup_uncharge_swap(swp_entry_t entry, unsigned int nr_pages)
 	rcu_read_lock();
 	memcg = mem_cgroup_from_id(id);
 	if (memcg) {
+		/* paul: before the id put below, which may free memcg */
+		VM_WARN_ON_ONCE(nr_pages != 1);	/* THP swap not supported */
+		mpc_hook_swap_free(memcg, entry);
 		if (!mem_cgroup_is_root(memcg)) {
 			if (do_memsw_account())
 				page_counter_uncharge(&memcg->memsw, nr_pages);

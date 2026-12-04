@@ -16,6 +16,8 @@
 #ifndef _MPC_H
 #define _MPC_H
 
+#include <linux/mm_types.h>    /* swp_entry_t; mm_inline.h already pulls it in via swap.h */
+
 #define DEPTH_NR_BINS         1000
 #define MPC_MAX_DEPTH         200000
 
@@ -57,8 +59,17 @@ void mpc_hook_first_access(struct folio *folio);
 void mpc_hook_from_gen(struct folio *folio, struct lru_gen_folio *lrugen,
 			struct mem_cgroup *memcg, int old_gen);
 
-/* Case 2: refault -- a swapped-out page was accessed and mapped back in */
-void mpc_hook_slow_refault(struct folio *folio);
+/* Case 2: refault -- a swapped-out page was accessed and mapped back in.
+ * Called from do_swap_page before swap_free(entry), while the slot (and its
+ * stamp) still exists.
+ */
+void mpc_hook_slow_refault(struct folio *folio, swp_entry_t entry);
+
+/* Swap tracking: stamp the swap-out tick in the slot (__remove_mapping), and
+ * drop the event if the slot is freed without a refault (swap uncharge).
+ */
+void mpc_hook_swapout(struct folio *folio, swp_entry_t entry);
+void mpc_hook_swap_free(struct mem_cgroup *memcg, swp_entry_t entry);
 
 /* Display MPC metrics in cgroup seq_file */
 int mpc_seq_show(struct seq_file *m, struct mpc_endpoint *mpc);
