@@ -127,15 +127,18 @@ static void mpc_hist_print(struct mpc_hist *hist, mpc_tick_t now)
 //and dump every bin into old_events.
 static void mpc_hist_advance_if_needed(struct mpc_hist *hist, mpc_tick_t now)
 {
+	unsigned long flags;
+
 	if (likely(READ_ONCE(hist->last_tick) == now))
 		return;
 
-	spin_lock(&hist->lock);
+	//irqsave: reachable under xa_lock_irq(i_pages) via mpc_hook_swapout.
+	spin_lock_irqsave(&hist->lock, flags);
 	if ((s32)(now - hist->last_tick) > 0) {
 		mpc_hist_print(hist, now);	//debug
 		mpc_hist_advance(hist, now);
 	}
-	spin_unlock(&hist->lock);
+	spin_unlock_irqrestore(&hist->lock, flags);
 }
 
 /* ---------------------------------------------------------------------
