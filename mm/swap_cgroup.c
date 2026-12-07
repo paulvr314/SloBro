@@ -18,7 +18,7 @@ static struct swap_cgroup_ctrl swap_cgroup_ctrl[MAX_SWAPFILES];
 
 struct swap_cgroup {
 	unsigned short		id;
-	mpc_tick_t          mpc_tick;           //swapout tick + 1 -- 0 means not tracked 
+	mpc_tick_t          mpc_tick;           //swapout hist bin id + 1 -- 0 means not tracked 
 };
 #define SC_PER_PAGE	(PAGE_SIZE/sizeof(struct swap_cgroup))
 
@@ -167,7 +167,7 @@ unsigned short lookup_swap_cgroup_id(swp_entry_t ent)
 	return lookup_swap_cgroup(ent, NULL)->id;
 }
 
-/* paul: read the raw MPC stamp for a slot (tick + 1, 0 = none) */
+/* paul: read the raw MPC stamp for a slot (bin id + 1, 0 = none) */
 mpc_tick_t lookup_swap_cgroup_mpc_tick(swp_entry_t ent)
 {
     return READ_ONCE(lookup_swap_cgroup(ent, NULL)->mpc_tick);

@@ -2,14 +2,17 @@
 /*
  * include/linux/mpc_hist.h
  *
- * A coarse tick clock for MPC tracking. It starts at 0 when reset and
- * goes up by one every MPC_HIST_TICK_SECS seconds.
+ * A self-balancing histogram of swapout events, used to estimate how many
+ * pages were swapped out after a given page and are still in swap (its
+ * depth in the swap part of the LRU stack).
  *
- * Nothing ticks the clock. It stores only the jiffies value from its
- * last reset, and mpc_clock_now() works out the current tick from the
- * time elapsed since then. So there is no thread or timer to manage, the
- * clock never drifts, and reading it costs one load and one division by
- * a constant.
+ * Bins are defined by event count, not by time. Each bin has an id, and a
+ * swapout is stamped with the id of the newest bin. A new bin opens once
+ * the newest one has received about 1/MPC_HIST_NR_BINS of the live events,
+ * and when every slot is in use the two adjacent bins with the smallest
+ * combined count are merged. So bins stay roughly equal in size, whatever
+ * the workload's swap rate or footprint, and the depth error (at most half
+ * a bin) is about live_events / (2 * MPC_HIST_NR_BINS).
  *
  * Like mpc.h, this header stays thin. It needs only <linux/types.h>, so
  * it can be included anywhere mpc.h is.
@@ -23,31 +26,26 @@
 struct mpc_hist;
 
 /*
- * A clock tick. This is also the type callers should use to store a tick
- * (e.g. per swap slot). All tick subtraction is done in this type, so a
- * stored tick and the current tick are always truncated to the same width.
- * With 60 s ticks, u32 wraps after ~8000 years.
+ * A bin id, as returned by mpc_hist_record(). This is also the type callers
+ * should use to store a stamp (e.g. per swap slot). Ids only go up, and are
+ * compared by signed difference, so wraparound is harmless. A new id is
+ * used at most once every MPC_HIST_MIN_BIN_EVENTS swapouts, so u32 does not
+ * wrap in practice anyway.
  */
 typedef u32 mpc_tick_t;
 
-//return the current tick
-mpc_tick_t mpc_clock_now(struct mpc_hist *hist);
-
-//return the difference between the current tick and a previous tick
-mpc_tick_t mpc_clock_elapsed(struct mpc_hist *hist, mpc_tick_t prev_tick);
-
-//add a new event to the histogram at the current tick, return the current tick
+//add a new event to the histogram, return the id of the bin it went into
 mpc_tick_t mpc_hist_record(struct mpc_hist *hist);
 
-//remove an event that occurred at a previous tick, returns the depth of
-//that tick in the histogram (never negative; matches record_depth()'s u32)
-u32 mpc_hist_remove_get_depth(struct mpc_hist *hist, mpc_tick_t prev_tick);
+//remove an event recorded with the given id, returns the depth of that
+//event in the histogram (never negative; matches record_depth()'s u32)
+u32 mpc_hist_remove_get_depth(struct mpc_hist *hist, mpc_tick_t id);
 
-//return the depth an event in the old events bin would have, without
-//removing anything (for accesses with no valid tick)
+//return the depth an event in the oldest bin would have, without removing
+//anything (for accesses with no valid stamp)
 u32 mpc_hist_get_depth_old(struct mpc_hist *hist);
 
-//create a new mpc_hist struct and initialize everything to 0, including the clock
+//create a new, empty mpc_hist struct
 struct mpc_hist *mpc_hist_init(void);
 
 void mpc_hist_free(struct mpc_hist *hist);

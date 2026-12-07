@@ -65,7 +65,7 @@ void mpc_hook_from_gen(struct folio *folio, struct lru_gen_folio *lrugen,
  */
 void mpc_hook_slow_refault(struct folio *folio, swp_entry_t entry);
 
-/* Swap tracking: stamp the swap-out tick in the slot (__remove_mapping), and
+/* Swap tracking: stamp the swap-out hist bin id in the slot (__remove_mapping), and
  * drop the event if the slot is freed without a refault (swap uncharge).
  */
 void mpc_hook_swapout(struct folio *folio, swp_entry_t entry);

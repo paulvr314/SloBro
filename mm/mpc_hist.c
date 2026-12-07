@@ -2,255 +2,264 @@
 /*
  * mm/mpc_hist.c
  *
- * A coarse tick clock for MPC tracking. See include/linux/mpc_hist.h.
+ * A self-balancing, count-based histogram of swapout events. See
+ * include/linux/mpc_hist.h for the idea.
  *
- * The clock is computed when it is read: the current tick is
- * (jiffies - start_jiffies) / (MPC_HIST_TICK_SECS * HZ). jiffies has a
- * resolution of 1/HZ (1-10 ms), far finer than a tick measured in
- * seconds, and reading it is just a memory load, so this is cheap enough
- * for hot paths such as the MGLRU hooks.
+ * Layout: bins[0..nr_bins-1] is ordered oldest to newest, and bins[i] covers
+ * every id from bins[i].first_id up to bins[i+1].first_id - 1. The newest
+ * bin, bins[nr_bins-1], is the only one that receives new events, and its id
+ * is cur_id. Merging two bins keeps the older first_id, so the merged bin
+ * covers both id ranges and stamps already handed out still resolve.
  *
- * Unsigned subtraction keeps the elapsed time correct across a jiffies
- * wraparound, as long as one run stays shorter than a full wrap. That is
- * no concern on 64-bit; on 32-bit with HZ=1000 it is about 49 days.
+ * Nothing ages out: the oldest bin just keeps absorbing merges. So there is
+ * no clock and no separate old-events counter.
  *
- * jiffies stops while the system is suspended, so the clock does too.
- */ 
+ * Locking: merges move counts between bins, so every operation takes
+ * hist->lock. It is irqsave because mpc_hist_record() is called under
+ * xa_lock_irq(i_pages) (via mpc_hook_swapout), and an IRQ-safe lock must
+ * never be taken with IRQs on elsewhere. Each operation is one scan of at
+ * most MPC_HIST_NR_BINS bins, once per swapout or swapin.
+ */
 
-#include <linux/jiffies.h>      //for jiffies, HZ
-#include <linux/compiler.h>	 	//for WRITE_ONCE, READ_ONCE	
-#include <linux/build_bug.h>	//for static_assert
-#include <linux/atomic.h>		//for atomic_t
-#include <linux/slab.h>		//for kzalloc, kfree
+#include <linux/jiffies.h>		//for jiffies, HZ, time_after
+#include <linux/compiler.h>		//for READ_ONCE
+#include <linux/slab.h>			//for kzalloc, kfree
 #include <linux/spinlock.h>		//for spinlock_t
 #include <linux/printk.h>		//for pr_info
-#include <linux/kernel.h>		//for scnprintf
+#include <linux/kernel.h>		//for scnprintf, max
+#include <linux/string.h>		//for memmove, memcpy
+#include <linux/bug.h>			//for WARN_ON_ONCE
 
 #include <linux/mpc_hist.h>
 
-#define MPC_HIST_TICK_SECS	    60
-#define MPC_HIST_TICK_JIFFIES	((unsigned long)MPC_HIST_TICK_SECS * HZ)
-#define HISTOGRAM_NR_BINS        10
+//number of bins, and so the resolution: depth error <= live / (2 * NR_BINS)
+#define MPC_HIST_NR_BINS		32
+//a bin is never closed before receiving this many events, so tiny workloads
+//do not churn through ids and merges on every swapout
+#define MPC_HIST_MIN_BIN_EVENTS		32
+//debug: how often to log the bin layout
+#define MPC_HIST_PRINT_JIFFIES		(60 * HZ)
 
-
-struct mpc_hist {
-	unsigned long start_jiffies;			//jiffies when we started counting
-	mpc_tick_t last_tick;					//last tick we recorded an event at
-	atomic_t histogram[HISTOGRAM_NR_BINS];	//histogram of events on by tick count, circular
-	int histogram_top;						//index of the top bin in the histogram
-	atomic_t old_events;		    		//tracks pages that have moved through all bins above
-	spinlock_t lock;						//serializes advancing; record/remove stay lock-free
+struct mpc_hist_bin {
+	mpc_tick_t first_id;	//oldest id this bin covers
+	int count;		//live events in this bin
 };
 
-/*How to manage histograms: Events will always be placed in the bin calculated as
- (tick % HISTOGRAM_NR_BINS). Since we start at tick 0, histogram top points to 0.
- It then increases untill it raps around.*/
+struct mpc_hist {
+	spinlock_t lock;
+	struct mpc_hist_bin bins[MPC_HIST_NR_BINS];	//oldest first
+	int nr_bins;			//bins in use, always >= 1
+	mpc_tick_t cur_id;		//id of the newest bin
+	int cur_received;		//events the newest bin has received in total
+	int live;			//sum of all bin counts
+	unsigned long next_print;	//debug: jiffies of the next layout log
+};
 
 /* ---------------------------------------------------------------------
- * clock management
+ * histogram upkeep (caller holds hist->lock)
  * --------------------------------------------------------------------- */
 
-// Current tick: whole MPC_HIST_TICK_SECS periods since the last reset
-mpc_tick_t mpc_clock_now(struct mpc_hist *hist)
+//merge the adjacent pair with the smallest combined count, freeing one slot.
+//The newest bin may take part too: it is full by the time we get here.
+static void mpc_hist_merge_smallest(struct mpc_hist *hist)
 {
-	unsigned long elapsed = jiffies - hist->start_jiffies;
+	int best = 0;
+	int best_sum = INT_MAX;
 
-	return (mpc_tick_t)(elapsed / MPC_HIST_TICK_JIFFIES);
-}
+	for (int i = 0; i + 1 < hist->nr_bins; i++) {
+		int sum = hist->bins[i].count + hist->bins[i + 1].count;
 
-// Get the difference between current tick of the clock and a previous tick.
-mpc_tick_t mpc_clock_elapsed(struct mpc_hist *hist, mpc_tick_t prev_tick)
-{
-	mpc_tick_t now = mpc_clock_now(hist);
-
-	return now - prev_tick;
-}
-
-/* ---------------------------------------------------------------------
- * histogram upkeep
- * --------------------------------------------------------------------- */
-
-//advance the histogram to the current tick, and move any bin that has left
-//the histogram into the bottom_bin counter.
-//sets last_tick to now, and histogram_top to the new top bin
-static void mpc_hist_advance(struct mpc_hist *hist, mpc_tick_t now)
-{
-	int top = hist->histogram_top;
-	int new_top = now % HISTOGRAM_NR_BINS;
-	mpc_tick_t elapsed = now - hist->last_tick;
-
-	//if more ticks have occurred than bins, just clear everything
-	if (elapsed >= HISTOGRAM_NR_BINS) {
-		int total = 0;
-		for (int i = 0; i < HISTOGRAM_NR_BINS; i++) {
-			total += atomic_xchg(&hist->histogram[i], 0);
-		}
-		atomic_add(total, &hist->old_events);
-		top = new_top;
-	} else {
-		//advance the top bin to the current tick, clearing any bins we skip
-		while (top != new_top) {
-			top = (top + 1) % HISTOGRAM_NR_BINS;
-			atomic_add(atomic_xchg(&hist->histogram[top], 0), &hist->old_events);
+		//<= prefers the newer pair on ties, which keeps old bins
+		//(already merged, larger id ranges) from growing on empty ties
+		if (sum <= best_sum) {
+			best = i;
+			best_sum = sum;
 		}
 	}
 
-	WRITE_ONCE(hist->histogram_top, new_top);
-	WRITE_ONCE(hist->last_tick, now);
+	//bins[best] keeps its first_id, so it now covers both id ranges
+	hist->bins[best].count = best_sum;
+	memmove(&hist->bins[best + 1], &hist->bins[best + 2],
+		(hist->nr_bins - best - 2) * sizeof(hist->bins[0]));
+	hist->nr_bins--;
 }
 
-//debug: log the histogram as it is right before an advance. Bins are printed
-//newest first, starting at histogram_top, so position i holds events from
-//i ticks before last_tick. Caller holds hist->lock, so the layout is stable
-//(counts can still change under us, since record/remove are lock-free).
-static void mpc_hist_print(struct mpc_hist *hist, mpc_tick_t now)
+//open a new newest bin, merging first if every slot is in use
+static void mpc_hist_open_bin(struct mpc_hist *hist)
 {
-	char buf[HISTOGRAM_NR_BINS * 12 + 1];
-	int len = 0;
-	int bin = hist->histogram_top;
+	if (hist->nr_bins == MPC_HIST_NR_BINS)
+		mpc_hist_merge_smallest(hist);
 
-	for (int i = 0; i < HISTOGRAM_NR_BINS; i++) {
-		len += scnprintf(buf + len, sizeof(buf) - len, " %d",
-				 atomic_read(&hist->histogram[bin]));
-		bin = (bin + HISTOGRAM_NR_BINS - 1) % HISTOGRAM_NR_BINS;
-	}
-
-	pr_info("mpc_hist %p: last_tick=%u now=%u top=%d bins(newest first):%s old_events=%d\n",
-		hist, hist->last_tick, now, hist->histogram_top, buf,
-		atomic_read(&hist->old_events));
+	hist->cur_id++;
+	hist->bins[hist->nr_bins].first_id = hist->cur_id;
+	hist->bins[hist->nr_bins].count = 0;
+	hist->nr_bins++;
+	hist->cur_received = 0;
 }
 
-//advances at most once per tick. The common case (already at this tick) is a
-//single lock-free read. Otherwise take the lock and recheck, since another CPU
-//may have advanced already -- possibly past us, if our now is stale. Only ever
-//advance forward: a stale now would otherwise look like a huge elapsed time
-//and dump every bin into old_events.
-static void mpc_hist_advance_if_needed(struct mpc_hist *hist, mpc_tick_t now)
+//the newest bin is full once it has received its share of the live events
+static bool mpc_hist_cur_full(struct mpc_hist *hist)
 {
-	unsigned long flags;
+	int target = max(MPC_HIST_MIN_BIN_EVENTS, hist->live / MPC_HIST_NR_BINS);
 
-	if (likely(READ_ONCE(hist->last_tick) == now))
-		return;
+	return hist->cur_received >= target;
+}
 
-	//irqsave: reachable under xa_lock_irq(i_pages) via mpc_hook_swapout.
-	spin_lock_irqsave(&hist->lock, flags);
-	if ((s32)(now - hist->last_tick) > 0) {
-		mpc_hist_print(hist, now);	//debug
-		mpc_hist_advance(hist, now);
+//find the bin covering id: the newest bin whose first_id is not after it.
+//Ids are compared by signed difference, so wraparound is harmless. An id
+//older than every bin cannot happen (bins[0] covers everything back to the
+//first id), but if it does, it falls into the oldest bin.
+static int mpc_hist_find_bin(struct mpc_hist *hist, mpc_tick_t id)
+{
+	for (int i = hist->nr_bins - 1; i > 0; i--) {
+		if ((s32)(id - hist->bins[i].first_id) >= 0)
+			return i;
 	}
-	spin_unlock_irqrestore(&hist->lock, flags);
+	return 0;
 }
 
 /* ---------------------------------------------------------------------
- * depth calculation
+ * depth calculation (caller holds hist->lock)
  * --------------------------------------------------------------------- */
 
-//counts are kept signed, and small races can leave a bin slightly negative.
-//clamp to 0 here so that can't become a huge u32 depth that lands in the MPC
-//overflow bin.
-static u32 depth_clamp(int depth)
+//depth of an event in the given bin: all events in newer bins, plus half
+//of the events in its own bin. Never negative.
+static u32 mpc_hist_bin_depth(struct mpc_hist *hist, int bin)
 {
+	int depth = hist->bins[bin].count / 2;
+
+	for (int i = bin + 1; i < hist->nr_bins; i++)
+		depth += hist->bins[i].count;
+
 	return depth < 0 ? 0 : depth;
 }
 
-//get the depth from a bin in the histogram.
-//returns the number of events in all bins above the given bin,
-//plus half of the number of events in the given bin.
-static int get_depth(struct mpc_hist *hist, int hist_bin)
+/* ---------------------------------------------------------------------
+ * debug
+ * --------------------------------------------------------------------- */
+
+struct mpc_hist_snapshot {
+	int counts[MPC_HIST_NR_BINS];
+	int nr_bins;
+	int live;
+	mpc_tick_t cur_id;
+};
+
+//called with hist->lock held: returns true (and fills snap) at most once
+//per MPC_HIST_PRINT_JIFFIES, so the caller can log it after unlocking
+static bool mpc_hist_snapshot_due(struct mpc_hist *hist,
+				  struct mpc_hist_snapshot *snap)
 {
-	//get half of current bin
-	int depth = atomic_read(&hist->histogram[hist_bin]) / 2;
+	if (!time_after_eq(jiffies, hist->next_print))
+		return false;
 
-	//add number of events in all bins above, stopping once we've added the top bin
-	int bin = hist_bin;
-	int top = READ_ONCE(hist->histogram_top);
-	while (bin != top) {
-		bin = (bin + 1) % HISTOGRAM_NR_BINS;
-		depth += atomic_read(&hist->histogram[bin]);
-	}
-
-	return depth;
+	hist->next_print = jiffies + MPC_HIST_PRINT_JIFFIES;
+	for (int i = 0; i < hist->nr_bins; i++)
+		snap->counts[i] = hist->bins[i].count;
+	snap->nr_bins = hist->nr_bins;
+	snap->live = hist->live;
+	snap->cur_id = hist->cur_id;
+	return true;
 }
 
-//get the depth of an event in the old events bin
-//returns the total number of events in the histogram, 
-//plus half of the number of events in the old events bin.
-static int get_depth_old(struct mpc_hist *hist)
+//debug: log a layout snapshot, newest bin first. Not under hist->lock, so
+//printk never runs with IRQs off on our account.
+static void mpc_hist_print(struct mpc_hist *hist, struct mpc_hist_snapshot *snap)
 {
-	int depth = atomic_read(&hist->old_events) / 2;
+	char buf[MPC_HIST_NR_BINS * 12 + 1];
+	int len = 0;
 
-	for (int i = 0; i < HISTOGRAM_NR_BINS; i++) {
-		depth += atomic_read(&hist->histogram[i]);
-	}
+	for (int i = snap->nr_bins - 1; i >= 0; i--)
+		len += scnprintf(buf + len, sizeof(buf) - len, " %d",
+				 snap->counts[i]);
 
-	return depth;
+	pr_info("mpc_hist %p: cur_id=%u live=%d nr_bins=%d bins(newest first):%s\n",
+		hist, snap->cur_id, snap->live, snap->nr_bins, buf);
 }
 
 /* ---------------------------------------------------------------------
- * record events
+ * record / remove
  * --------------------------------------------------------------------- */
 
- //records a time stamp in the histogram at the current tick
- //also does upkeep on the histogram if needed
- mpc_tick_t mpc_hist_record(struct mpc_hist *hist) {
-	//upkeep
-	mpc_tick_t now = mpc_clock_now(hist);
-	mpc_hist_advance_if_needed(hist, now);
+//records an event in the newest bin, opening a new one first if it is full.
+//Returns the id of the bin the event went into.
+mpc_tick_t mpc_hist_record(struct mpc_hist *hist)
+{
+	struct mpc_hist_snapshot snap;
+	unsigned long flags;
+	bool print;
+	mpc_tick_t id;
 
-	//add to the bin for the tick we return (not histogram_top, which another
-	//CPU may have moved), so record and remove always touch the same bin
-	atomic_inc(&hist->histogram[now % HISTOGRAM_NR_BINS]);
+	spin_lock_irqsave(&hist->lock, flags);
+	if (mpc_hist_cur_full(hist))
+		mpc_hist_open_bin(hist);
 
-	return now;
- }
+	hist->bins[hist->nr_bins - 1].count++;
+	hist->cur_received++;
+	hist->live++;
+	id = hist->cur_id;
+	print = mpc_hist_snapshot_due(hist, &snap);
+	spin_unlock_irqrestore(&hist->lock, flags);
 
- //removes an event from the histogram at the given tick
- //also does upkeep on the histogram if needed
- u32 mpc_hist_remove_get_depth(struct mpc_hist *hist, mpc_tick_t tick) {
-	//upkeep
-	mpc_tick_t now = mpc_clock_now(hist);
-	mpc_hist_advance_if_needed(hist, now);
+	if (print)
+		mpc_hist_print(hist, &snap);	//debug
 
-	//remove from the correct bin, checking first whether tick falls in the
-	//histogram or old events bin
-	//unsigned, so a tick from the future wraps to a huge value and is
-	//treated as old rather than decrementing an unrelated bin
-	mpc_tick_t elapsed = now - tick;
-	if (elapsed >= HISTOGRAM_NR_BINS) {
-		//tick is in old_events
-		atomic_dec(&hist->old_events);
-		return depth_clamp(get_depth_old(hist));
-	}
-	atomic_dec(&hist->histogram[tick % HISTOGRAM_NR_BINS]);
-	return depth_clamp(get_depth(hist, tick % HISTOGRAM_NR_BINS));
+	return id;
 }
 
-//returns the depth of an event in the old events bin without removing
-//anything. Used for accesses we have no valid tick for (no stamp, or the
-//page was stamped by a different cgroup's histogram).
+//removes an event recorded with the given id, and returns its depth
+//(computed after the removal, as before)
+u32 mpc_hist_remove_get_depth(struct mpc_hist *hist, mpc_tick_t id)
+{
+	unsigned long flags;
+	u32 depth;
+	int bin;
+
+	spin_lock_irqsave(&hist->lock, flags);
+	bin = mpc_hist_find_bin(hist, id);
+
+	//every remove pairs with one record (the stamp is consumed by xchg),
+	//so an empty bin here means a stamp from somewhere else
+	if (!WARN_ON_ONCE(hist->bins[bin].count <= 0)) {
+		hist->bins[bin].count--;
+		hist->live--;
+	}
+	depth = mpc_hist_bin_depth(hist, bin);
+	spin_unlock_irqrestore(&hist->lock, flags);
+
+	return depth;
+}
+
+//returns the depth of an event in the oldest bin without removing anything.
+//Used for accesses we have no valid stamp for (no stamp, or the page was
+//stamped by a different cgroup's histogram).
 u32 mpc_hist_get_depth_old(struct mpc_hist *hist)
 {
-	//upkeep, so events that have aged out are counted in old_events
-	mpc_hist_advance_if_needed(hist, mpc_clock_now(hist));
+	unsigned long flags;
+	u32 depth;
 
-	return depth_clamp(get_depth_old(hist));
+	spin_lock_irqsave(&hist->lock, flags);
+	depth = mpc_hist_bin_depth(hist, 0);
+	spin_unlock_irqrestore(&hist->lock, flags);
+
+	return depth;
 }
 
 /* ---------------------------------------------------------------------
  * struct lifecycle
  * --------------------------------------------------------------------- */
 
-//create a new mpc_hist struct and initialize everything to 0, including the clock
-struct mpc_hist *mpc_hist_init(void) {
-	
+//create a new mpc_hist struct with one empty bin (id 0)
+struct mpc_hist *mpc_hist_init(void)
+{
 	struct mpc_hist *hist = kzalloc(sizeof(struct mpc_hist), GFP_KERNEL);
+
 	if (!hist)
 		return NULL;
 
-	hist->start_jiffies = jiffies;
-	hist->histogram_top = 0;
-	atomic_set(&hist->old_events, 0);
 	spin_lock_init(&hist->lock);
+	hist->nr_bins = 1;	//bins[0] = { first_id 0, count 0 } from kzalloc
+	hist->next_print = jiffies + MPC_HIST_PRINT_JIFFIES;
 
 	return hist;
 }
@@ -261,4 +270,4 @@ void mpc_hist_free(struct mpc_hist *hist)
 		return;
 
 	kfree(hist);
-}	
+}

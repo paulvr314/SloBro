@@ -58,7 +58,7 @@ struct mpc_endpoint {
     struct mutex lock;          /* serializes enable/disable */
 
     //histogram
-    struct mpc_hist *hist;      /* coarse tick clock for tracking time */
+    struct mpc_hist *hist;      /* self-balancing swapout histogram  */
 };
 
 /* ---------------------------------------------------------------------
@@ -205,7 +205,7 @@ void mpc_hook_from_gen(struct folio *folio, struct lru_gen_folio *lrugen, struct
  * Swap tracking
  *
  * Each swap slot stores (in swap_cgroup) the id of the memcg that owns it
- * and the tick + 1 at which the page was swapped out (0 = no stamp).
+ * and the hist bin id + 1 the page was swapped out into (0 = no stamp).
  * Invariant: a nonzero stamp means there is exactly one event for that slot
  * in the histogram of the memcg named by the slot's id. Swap-out stamps and
  * records; refault and slot free each clear the stamp atomically, and
@@ -259,7 +259,7 @@ void mpc_hook_slow_refault(struct folio *folio, swp_entry_t entry)
         if (swap_memcg && swap_memcg->mpc) {
             swap_depth = mpc_hist_remove_get_depth(swap_memcg->mpc->hist,
                                                    stamp - 1);
-            //the tick only means something in the histogram it was
+            //the bin id only means something in the histogram it was
             //recorded in
             have_swap_depth = (swap_memcg == memcg);
         }
